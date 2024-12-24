@@ -1,0 +1,305 @@
+const std = @import("std");
+
+fn splitDigits(decimal: usize) ?struct { left: usize, right: usize } {
+    var digit_buffer: [22]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digit_buffer, "{d}", .{decimal}) catch return null;
+    if ((digits.len % 2) != 0)
+        return null;
+    const midpoint = digits.len / 2;
+    return .{
+        .left = std.fmt.parseInt(usize, digits[0..midpoint], 10) catch return null,
+        .right = std.fmt.parseInt(usize, digits[midpoint..], 10) catch return null,
+    };
+}
+
+const depthbased = struct {
+    const LeftRightPair = struct {
+        left: ?usize = null,
+        right: ?usize = null,
+    };
+
+    pub fn pick(pair: *LeftRightPair) *?usize {
+        if (pair.left != null)
+            return &pair.left;
+        return &pair.right;
+    }
+
+    pub fn permuteStone(stone: usize) LeftRightPair {
+        if (stone == 0)
+            return .{ .left = 1 };
+
+        if (splitDigits(stone)) |split|
+            return .{ .left = split.left, .right = split.right };
+        
+        return .{ .left = stone * 2024 };
+    }
+
+    fn permuteStoneRepeat(stone: usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        var stack = try allocator.alloc(LeftRightPair, repetitions + 1);
+        defer allocator.free(stack);
+
+        var count: usize = 0;
+        var depth: usize = 0;
+        stack[depth].left = stone;
+
+        while (true) {
+            const entry = &stack[depth];
+            const entry_value = pick(entry);
+            if (entry_value.*) |value| {
+                entry_value.* = null;
+
+                std.debug.print(".", .{});
+                depth += 1;
+                if (depth > repetitions) {
+                    count += 1;
+                    depth -= 1;
+                    std.debug.print("\u{0008}", .{});
+                    continue;
+                }
+
+                stack[depth] = permuteStone(value);
+            } else {
+                std.debug.print("\u{0008} \u{0008}", .{});
+                depth -= 1;
+                if (depth == 0) break;
+            }
+        }
+
+        return count;
+    }
+
+    fn permuteStonesRepeat(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        var accum: usize = 0;
+        for (initial) |stone| {
+            std.debug.print("{d: >8} : ", .{stone});
+            const count = try permuteStoneRepeat(stone, repetitions, allocator);
+            std.debug.print(" : {d}\n", .{count});
+            accum += count;
+        }
+        return accum;
+    }
+};
+
+const depththreads = struct {
+    const AtomicUsize = std.atomic.Value(usize);
+
+    fn permuteStoneRepeat(stone: usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        var stack = try allocator.alloc(depthbased.LeftRightPair, repetitions + 1);
+        defer allocator.free(stack);
+
+        var count: usize = 0;
+        var depth: usize = 0;
+        stack[depth].left = stone;
+
+        while (true) {
+            const entry = &stack[depth];
+            const entry_value = depthbased.pick(entry);
+            if (entry_value.*) |value| {
+                entry_value.* = null;
+
+                depth += 1;
+                if (depth > repetitions) {
+                    count += 1;
+                    depth -= 1;
+                    continue;
+                }
+
+                stack[depth] = depthbased.permuteStone(value);
+            } else {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+        }
+
+        return count;
+    }
+
+    fn permuteStoneThread(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator, total_count: *AtomicUsize) void {
+        for (initial) |stone| {
+            const count = permuteStoneRepeat(stone, repetitions, allocator) catch |err| {
+                std.log.err("Failed permuting: {any}", .{err});
+                return;
+            };
+            std.log.debug("{d} : {d}", .{stone, count});
+            _ = total_count.fetchAdd(count, .seq_cst);
+        }
+    }
+
+    fn permuteStonesRepeat(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        // Start thread for each initial value
+        // eventually start a thread for each core
+        const thread_count: usize = 8;
+
+        var pool: std.Thread.Pool = undefined;
+        try pool.init(.{ .allocator = allocator, .n_jobs = thread_count });
+        defer pool.deinit();
+
+        var stone_count = AtomicUsize.init(0);
+        
+        // TODO: copy initial into a resizable (bounded?) array of (stone, repetition) values
+        // perform a permutation until array size >= thread_count
+
+        // work chunks....
+        const bucket_size = initial.len / thread_count;
+        // divide by thread count
+        var offset: usize = 0;
+        while (offset < initial.len) : (offset += bucket_size) {
+            const end = @min(offset + bucket_size, initial.len);
+            std.log.debug("Range: {d}..{d}", .{offset, end});
+            try pool.spawn(permuteStoneThread, .{ initial[offset..end], repetitions, allocator, &stone_count });
+        }
+
+        var wg = std.Thread.WaitGroup{};
+        pool.waitAndWork(&wg);
+
+        return stone_count.load(.unordered);
+    }
+};
+
+const nodes = struct {
+    const StoneLine = std.DoublyLinkedList(usize);
+
+    fn permuteStonesRepeat(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        var accum: usize = 0;
+
+        for (initial) |root| {
+            std.debug.print("{d: >8} : ", .{root});
+
+            var stones = StoneLine{};
+            {
+                const node = try arena_allocator.create(StoneLine.Node);
+                node.*.data = root;
+                stones.append(node);
+            }
+
+            for (0..repetitions) |_| {
+                std.debug.print(".", .{});
+
+                var stone_node = stones.first;
+                while (stone_node) |stone| : (stone_node = stone_node.?.next) {
+                    if (stone.data == 0) {
+                        stone.*.data = 1;
+                        continue;
+                    }
+
+                    if (splitDigits(stone.data)) |split| {
+                        stone.*.data = split.left;
+
+                        const node = try arena_allocator.create(StoneLine.Node);
+                        node.*.data = split.right;
+                        stones.insertAfter(stone, node);
+
+                        stone_node = node;
+                        continue;
+                    }
+
+                    stone.*.data *= 2024;
+                }
+            }
+
+            std.debug.print(" : {d}\n", .{stones.len});
+
+            accum += stones.len;
+            _ = arena.reset(.retain_capacity);
+        }
+
+        return accum;
+    }
+};
+
+const linear = struct {
+    const StoneLine = std.ArrayList(usize);
+
+    fn permuteStones(stones: *StoneLine) !void {
+        var index: usize = 0;
+        while (index < stones.*.items.len) : (index += 1) {
+            if (stones.*.items[index] == 0) {
+                stones.*.items[index] = 1;
+                continue;
+            }
+
+            if (splitDigits(stones.*.items[index])) |split| {
+                stones.*.items[index] = split.left;
+                index += 1;
+                try stones.*.insert(index, split.right);
+                continue;
+            }
+
+            stones.*.items[index] *= 2024;
+        }
+    }
+
+    fn permuteStonesRepeat(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
+        var stones = StoneLine.init(allocator);
+        defer stones.deinit();
+
+        try stones.appendSlice(initial);
+
+        for (0..repetitions) |_| {
+            // resize once per permutation by doubling
+            try stones.ensureUnusedCapacity(stones.items.len);
+            try permuteStones(&stones);
+        }
+
+        return stones.items.len;
+    }
+};
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer {
+        _ = gpa.deinit();
+    }
+    const allocator = gpa.allocator();
+
+    const inputFilename = "input.txt";
+    const inputRepetitions = 75;
+
+    const inputFile = try std.fs.cwd().openFile(inputFilename, .{ .mode = .read_only });
+    defer inputFile.close();
+
+    const inputString = try inputFile.readToEndAlloc(allocator, 1024);
+    defer allocator.free(inputString);
+
+    var inputStones = try std.BoundedArray(usize, 20).init(0);
+    var tokens = std.mem.tokenizeAny(u8, inputString, " \r\n");
+    while (tokens.next()) |token| {
+        try inputStones.append(try std.fmt.parseInt(usize, token, 10));
+    }
+
+    const stone_count = try depththreads.permuteStonesRepeat(inputStones.slice(), inputRepetitions, allocator);
+
+    std.log.info("Stone count after {d} iterations: {d}", .{inputRepetitions, stone_count});
+}
+
+const expectEqual = std.testing.expectEqual;
+const expectEqualDeep = std.testing.expectEqualDeep;
+const expectError = std.testing.expectError;
+
+test "simple input" {
+    try expectEqual(22, linear.permuteStonesRepeat(&[_]usize{ 125, 17 }, 6, std.testing.allocator));
+    try expectEqual(55312, linear.permuteStonesRepeat(&[_]usize{ 125, 17 }, 25, std.testing.allocator));
+}
+
+test "split digits" {
+    const result1 = splitDigits(1000);
+     try expectEqual(10, result1.?.left);
+     try expectEqual(0, result1.?.right);
+
+    const result2 = splitDigits(10);
+     try expectEqual(1, result2.?.left);
+     try expectEqual(0, result2.?.right);
+    
+    const result3 = splitDigits(123456);
+     try expectEqual(123, result3.?.left);
+     try expectEqual(456, result3.?.right);
+
+     try expectEqual(null, splitDigits(0));
+     try expectEqual(null, splitDigits(1));
+     try expectEqual(null, splitDigits(100));
+     try expectEqual(null, splitDigits(404));
+}
