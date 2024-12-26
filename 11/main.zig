@@ -114,45 +114,82 @@ const depththreads = struct {
         return count;
     }
 
-    fn permuteStoneThread(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator, total_count: *AtomicUsize) void {
+    fn permuteStoneThread(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator, total_count: *usize) void {
         for (initial) |stone| {
             const count = permuteStoneRepeat(stone, repetitions, allocator) catch |err| {
                 std.log.err("Failed permuting: {any}", .{err});
                 return;
             };
             std.log.debug("{d} : {d}", .{stone, count});
-            _ = total_count.fetchAdd(count, .seq_cst);
+            total_count.* += count;
         }
     }
 
     fn permuteStonesRepeat(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator) !usize {
         // Start thread for each initial value
         // eventually start a thread for each core
-        const thread_count: usize = 8;
+        const thread_count: u32 = @intCast(try std.Thread.getCpuCount());
 
         var pool: std.Thread.Pool = undefined;
         try pool.init(.{ .allocator = allocator, .n_jobs = thread_count });
         defer pool.deinit();
 
-        var stone_count = AtomicUsize.init(0);
-        
-        // TODO: copy initial into a resizable (bounded?) array of (stone, repetition) values
-        // perform a permutation until array size >= thread_count
+        var counts = try allocator.alloc(usize, thread_count);
+        defer allocator.free(counts);
+        @memset(counts, 0);
 
-        // work chunks....
-        const bucket_size = initial.len / thread_count;
-        // divide by thread count
-        var offset: usize = 0;
-        while (offset < initial.len) : (offset += bucket_size) {
-            const end = @min(offset + bucket_size, initial.len);
-            std.log.debug("Range: {d}..{d}", .{offset, end});
-            try pool.spawn(permuteStoneThread, .{ initial[offset..end], repetitions, allocator, &stone_count });
+        var inputs = try std.ArrayList(usize).initCapacity(allocator, @max(thread_count, initial.len));
+        defer inputs.deinit();
+        inputs.appendSliceAssumeCapacity(initial);
+
+        std.log.debug("Inputs: {any}", .{initial});
+
+        var index: usize = 0;
+        while (inputs.items.len < thread_count) : (index += 1) {
+            if (index >= inputs.items.len)
+                index = 0;
+
+            const input = &inputs.items[index];
+
+            std.log.debug("Expanding {d}: {d}", .{index, input.*});
+
+            const result = depthbased.permuteStone(input.*);
+            if (result.left) |left| {
+                input.* = left;
+            }
+            if (result.right) |right| {
+                try inputs.insert(index + 1, right);
+                index += 1;
+            }
         }
 
+        std.log.debug("Expanded: {any}", .{inputs.items});
+
         var wg = std.Thread.WaitGroup{};
+
+        // work chunks....
+        const bucket_size = inputs.items.len / thread_count;
+        // divide by thread count
+        var offset: usize = 0;
+        index = 0;
+        while (offset < inputs.items.len) : (offset += bucket_size) {
+            const end = @min(offset + bucket_size, inputs.items.len);
+            std.log.debug("Range: {d}..{d}", .{offset, end});
+            pool.spawnWg(&wg, permuteStoneThread, .{ inputs.items[offset..end], repetitions, allocator, &counts[index] });
+            index += 1;
+        }
+
+        std.log.info("Waiting for threads to complete..", .{});
+
         pool.waitAndWork(&wg);
 
-        return stone_count.load(.unordered);
+        var total_count: usize = 0;
+        for (counts[0..thread_count]) |count| {
+            std.log.debug("Count: {d}", .{count});
+            total_count += count;
+        }
+
+        return total_count;
     }
 };
 
@@ -257,7 +294,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     const inputFilename = "input.txt";
-    const inputRepetitions = 75;
+    const inputRepetitions = 25;
 
     const inputFile = try std.fs.cwd().openFile(inputFilename, .{ .mode = .read_only });
     defer inputFile.close();
