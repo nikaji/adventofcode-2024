@@ -130,6 +130,8 @@ const depththreads = struct {
         // eventually start a thread for each core
         const thread_count: u32 = @intCast(try std.Thread.getCpuCount());
 
+        std.log.info("Threads: {d}", .{thread_count});
+
         var pool: std.Thread.Pool = undefined;
         try pool.init(.{ .allocator = allocator, .n_jobs = thread_count });
         defer pool.deinit();
