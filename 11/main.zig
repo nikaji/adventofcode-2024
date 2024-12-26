@@ -300,8 +300,12 @@ pub fn main() !void {
     }
     const allocator = gpa.allocator();
 
-    const inputFilename = "input.txt";
-    const inputRepetitions = 25;
+    var arg_iter = try std.process.argsWithAllocator(allocator);
+    defer arg_iter.deinit();
+
+    _ = arg_iter.skip();
+    const inputFilename = if (arg_iter.next()) |arg| arg else "input.txt";
+    const inputRepetitions = if (arg_iter.next()) |arg| try std.fmt.parseInt(usize, arg, 0) else 25;
 
     const inputFile = try std.fs.cwd().openFile(inputFilename, .{ .mode = .read_only });
     defer inputFile.close();
