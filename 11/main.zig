@@ -114,9 +114,9 @@ const depththreads = struct {
         return count;
     }
 
-    fn permuteStoneThread(initial: []const usize, repetitions: usize, allocator: std.mem.Allocator, total_count: *usize) void {
-        for (initial) |stone| {
-            const count = permuteStoneRepeat(stone, repetitions, allocator) catch |err| {
+    fn permuteStoneThread(initial: []const usize, repetitions: []const usize, allocator: std.mem.Allocator, total_count: *usize) void {
+        for (initial, repetitions) |stone, rep| {
+            const count = permuteStoneRepeat(stone, rep, allocator) catch |err| {
                 std.log.err("Failed permuting: {any}", .{err});
                 return;
             };
@@ -138,44 +138,50 @@ const depththreads = struct {
         defer allocator.free(counts);
         @memset(counts, 0);
 
-        var inputs = try std.ArrayList(usize).initCapacity(allocator, @max(thread_count, initial.len));
-        defer inputs.deinit();
-        inputs.appendSliceAssumeCapacity(initial);
+        const input_min_size = @max(thread_count, initial.len);
+        var input_repetitions = try std.ArrayList(usize).initCapacity(allocator, input_min_size);
+        defer input_repetitions.deinit();
+        var input_values = try std.ArrayList(usize).initCapacity(allocator, input_min_size);
+        defer input_values.deinit();
+
+        try input_values.appendSlice(initial);
+        try input_repetitions.appendNTimes(repetitions, initial.len);
 
         std.log.debug("Inputs: {any}", .{initial});
 
         var index: usize = 0;
-        while (inputs.items.len < thread_count) : (index += 1) {
-            if (index >= inputs.items.len)
+        while (input_values.items.len < thread_count) : (index += 1) {
+            if (index >= input_values.items.len)
                 index = 0;
 
-            const input = &inputs.items[index];
-
-            std.log.debug("Expanding {d}: {d}", .{index, input.*});
+            const input = &input_values.items[index];
+            const repetition = input_repetitions.items[index];
 
             const result = depthbased.permuteStone(input.*);
             if (result.left) |left| {
                 input.* = left;
+                input_repetitions.items[index] = repetition - 1;
             }
             if (result.right) |right| {
-                try inputs.insert(index + 1, right);
+                try input_values.insert(index + 1, right);
+                try input_repetitions.insert(index + 1, repetition - 1);
                 index += 1;
             }
         }
 
-        std.log.debug("Expanded: {any}", .{inputs.items});
+        std.log.debug("Expanded: {any}", .{input_values.items});
+        std.log.debug("Expanded:   {any}", .{input_repetitions.items});
 
         var wg = std.Thread.WaitGroup{};
 
         // work chunks....
-        const bucket_size = inputs.items.len / thread_count;
+        const bucket_size = input_values.items.len / thread_count;
         // divide by thread count
         var offset: usize = 0;
         index = 0;
-        while (offset < inputs.items.len) : (offset += bucket_size) {
-            const end = @min(offset + bucket_size, inputs.items.len);
-            std.log.debug("Range: {d}..{d}", .{offset, end});
-            pool.spawnWg(&wg, permuteStoneThread, .{ inputs.items[offset..end], repetitions, allocator, &counts[index] });
+        while (offset < input_values.items.len) : (offset += bucket_size) {
+            const end = @min(offset + bucket_size, input_values.items.len);
+            pool.spawnWg(&wg, permuteStoneThread, .{ input_values.items[offset..end], input_repetitions.items[offset..end], allocator, &counts[index] });
             index += 1;
         }
 
@@ -185,7 +191,6 @@ const depththreads = struct {
 
         var total_count: usize = 0;
         for (counts[0..thread_count]) |count| {
-            std.log.debug("Count: {d}", .{count});
             total_count += count;
         }
 
